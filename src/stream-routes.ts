@@ -839,11 +839,11 @@ export interface StreamRouteMount {
   register(route: {
     kind: 'exact' | 'prefix'
     path: string
-    handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
+    handler: (req: IncomingMessage, res: ServerResponse, peer?: unknown) => void | Promise<void>
   }): () => void
   registerUpgrade(route: {
     path: string
-    handler: (req: IncomingMessage, socket: Duplex, head: Buffer) => void | Promise<void>
+    handler: (req: IncomingMessage, socket: Duplex, head: Buffer, peer?: unknown) => void | Promise<void>
   }): () => void
 }
 
@@ -863,6 +863,7 @@ export interface StreamRoutesOptions {
 export class StreamRoutes {
   #disposed = false
   #requestAuthentication: SimRequestAuthentication | undefined
+  readonly #admittedRequests = new WeakSet<IncomingMessage>()
   /** Proxied MJPEG streams die after this long without upstream bytes. */
   readonly #streamStallTimeoutMs: number
   readonly #streamTeardowns = new Set<() => void>()
@@ -1928,7 +1929,7 @@ export class StreamRoutes {
         rejectUpgrade(socket, 503)
         return
       }
-      if (!isTrustedRequest(req, false)) {
+      if (!isTrustedRequest(req, false, candidate => this.#isAuthenticated(candidate))) {
         rejectUpgrade(socket, 403)
         return
       }
@@ -2040,6 +2041,11 @@ export class StreamRoutes {
     this.#realStarts.clear()
   }
 
+  /** Record a request already admitted by DSH >= 0.3 WebServer (`handler(req, res, peer)`). */
+  markAdmitted(req: IncomingMessage): void {
+    this.#admittedRequests.add(req)
+  }
+
   /** Attach Host-owned authentication for Desktop requests whose proxy omits Origin. */
   attachRequestAuthentication(authenticate: SimRequestAuthentication): () => void {
     this.#requestAuthentication = authenticate
@@ -2048,8 +2054,18 @@ export class StreamRoutes {
     }
   }
 
+  #isAuthenticated(req: IncomingMessage): boolean {
+    if (this.#admittedRequests.has(req)) return true
+    if (this.#requestAuthentication === undefined) return false
+    try {
+      return this.#requestAuthentication(req) === true
+    } catch {
+      return false
+    }
+  }
+
   #requireTrusted(req: IncomingMessage, requireOrigin = false): void {
-    if (!isTrustedRequest(req, requireOrigin, this.#requestAuthentication)) {
+    if (!isTrustedRequest(req, requireOrigin, candidate => this.#isAuthenticated(candidate))) {
       throw new RouteError(403, 'the dsh-ios route requires a loopback trusted browser request', 'forbidden')
     }
   }
@@ -2158,70 +2174,79 @@ export class StreamRoutes {
  * them and tears down every open response/relay.
  */
 export function mountStreamRoutes(webServer: StreamRouteMount, routes: StreamRoutes): () => void {
+  const admit = (
+    handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>,
+  ) => (req: IncomingMessage, res: ServerResponse, peer?: unknown): void | Promise<void> => {
+    if (peer !== undefined) routes.markAdmitted(req)
+    return handler(req, res)
+  }
   const disposers = [
     webServer.register({
       kind: 'prefix',
       path: STREAM_ROUTE_PREFIX,
-      handler: (req, res) => routes.handleStream(req, res),
+      handler: admit((req, res) => routes.handleStream(req, res)),
     }),
     webServer.register({
       kind: 'prefix',
       path: SCREENSHOT_ROUTE_PREFIX,
-      handler: (req, res) => routes.handleScreenshot(req, res),
+      handler: admit((req, res) => routes.handleScreenshot(req, res)),
     }),
     webServer.register({
       kind: 'prefix',
       path: REAL_STREAM_ROUTE_PREFIX,
-      handler: (req, res) => routes.handleRealStream(req, res),
+      handler: admit((req, res) => routes.handleRealStream(req, res)),
     }),
     webServer.register({
       kind: 'exact',
       path: GRANT_ROUTE_PATH,
-      handler: (req, res) => routes.handleGrant(req, res),
+      handler: admit((req, res) => routes.handleGrant(req, res)),
     }),
     webServer.register({
       kind: 'exact',
       path: SWITCH_DEVICE_ROUTE_PATH,
-      handler: (req, res) => routes.handleSwitchDevice(req, res),
+      handler: admit((req, res) => routes.handleSwitchDevice(req, res)),
     }),
     webServer.register({
       kind: 'exact',
       path: DEVICES_ROUTE_PATH,
-      handler: (req, res) => routes.handleDevices(req, res),
+      handler: admit((req, res) => routes.handleDevices(req, res)),
     }),
     webServer.register({
       kind: 'exact',
       path: CAPTURE_ROUTE_PATH,
-      handler: (req, res) => routes.handleCapture(req, res),
+      handler: admit((req, res) => routes.handleCapture(req, res)),
     }),
     webServer.register({
       kind: 'exact',
       path: STATUS_ROUTE_PATH,
-      handler: (req, res) => routes.handleStatus(req, res),
+      handler: admit((req, res) => routes.handleStatus(req, res)),
     }),
     webServer.register({
       kind: 'exact',
       path: REAL_CONTROL_ROUTE_PATH,
-      handler: (req, res) => routes.handleRealControl(req, res),
+      handler: admit((req, res) => routes.handleRealControl(req, res)),
     }),
     webServer.register({
       kind: 'exact',
       path: DEVICE_ACTION_ROUTE_PATH,
-      handler: (req, res) => routes.handleDeviceAction(req, res),
+      handler: admit((req, res) => routes.handleDeviceAction(req, res)),
     }),
     webServer.register({
       kind: 'exact',
       path: REAL_DEVICE_STATUS_ROUTE_PATH,
-      handler: (req, res) => routes.handleRealDeviceStatus(req, res),
+      handler: admit((req, res) => routes.handleRealDeviceStatus(req, res)),
     }),
     webServer.register({
       kind: 'exact',
       path: REAL_START_ROUTE_PATH,
-      handler: (req, res) => routes.handleRealStart(req, res),
+      handler: admit((req, res) => routes.handleRealStart(req, res)),
     }),
     webServer.registerUpgrade({
       path: WS_ROUTE_PATH,
-      handler: (req, socket, head) => routes.handleWsUpgrade(req, socket, head),
+      handler: (req, socket, head, peer) => {
+        if (peer !== undefined) routes.markAdmitted(req)
+        return routes.handleWsUpgrade(req, socket, head)
+      },
     }),
   ]
   return () => {
@@ -2230,9 +2255,9 @@ export function mountStreamRoutes(webServer: StreamRouteMount, routes: StreamRou
   }
 }
 
-/** Public Host authentication subset; optional on older or headless profiles. */
+/** Public Host authentication subset; optional on DSH >= 0.3 or headless profiles. */
 type ConnectionContext = Context & {
-  connection: { requestRejection(req: IncomingMessage): number | undefined }
+  connection?: { requestRejection?(req: IncomingMessage): number | undefined }
 }
 
 /**
@@ -2251,7 +2276,8 @@ export function installStreamRoutes(ctx: Context, simHost: SimHostController, wd
     const dispose = mountStreamRoutes(webServer, routes)
     webCtx.inject(['connection'], connectionCtx => connectionCtx.effect(() => {
       const connection = (connectionCtx as ConnectionContext).connection
-      return routes.attachRequestAuthentication(req => connection.requestRejection(req) === undefined)
+      if (typeof connection?.requestRejection !== 'function') return () => {}
+      return routes.attachRequestAuthentication(req => connection.requestRejection!(req) === undefined)
     }, 'dsh-ios: authenticated Desktop stream requests'))
     return () => {
       dispose()

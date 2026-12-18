@@ -316,6 +316,48 @@ try {
       detachAuth()
     }
   }
+  {
+    const peerRoutes = new StreamRoutes(simHost, new StreamAccessController(), wda)
+    let statusHandler
+    const disposePeerMount = mountStreamRoutes({
+      register(entry) {
+        if (entry.path === REAL_DEVICE_STATUS_ROUTE_PATH) statusHandler = entry.handler
+        return () => {}
+      },
+      registerUpgrade() { return () => {} },
+    }, peerRoutes)
+    const peerServer = http.createServer((req, res) => {
+      const peer = req.headers['x-test-dsh03-peer'] === 'admitted' ? { id: 'desktop-peer' } : undefined
+      return statusHandler(req, res, peer)
+    })
+    await new Promise(resolveListen => peerServer.listen(0, '127.0.0.1', resolveListen))
+    const peerOrigin = `http://127.0.0.1:${peerServer.address().port}`
+    try {
+      const withoutPeer = await fetch(`${peerOrigin}${REAL_DEVICE_STATUS_ROUTE_PATH}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ device: UDID }),
+      })
+      const withPeer = await fetch(`${peerOrigin}${REAL_DEVICE_STATUS_ROUTE_PATH}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-test-dsh03-peer': 'admitted' },
+        body: JSON.stringify({ device: UDID }),
+      })
+      const crossSiteWithPeer = await fetch(`${peerOrigin}${REAL_DEVICE_STATUS_ROUTE_PATH}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-test-dsh03-peer': 'admitted', 'sec-fetch-site': 'cross-site' },
+        body: JSON.stringify({ device: UDID }),
+      })
+      step(
+        'DSH 0.3 WebServer peer admission authorizes origin-less Desktop POSTs without connection.requestRejection',
+        withoutPeer.status === 403 && withPeer.status === 200 && crossSiteWithPeer.status === 403,
+        `withoutPeer=${withoutPeer.status} withPeer=${withPeer.status} crossSite=${crossSiteWithPeer.status}`,
+      )
+    } finally {
+      disposePeerMount()
+      await new Promise(resolveClose => peerServer.close(resolveClose))
+    }
+  }
 
   const wrongMethod = await fetch(`${origin}${REAL_START_ROUTE_PATH}`, { method: 'GET', headers: { origin } })
   step('real-start rejects GET → 405', wrongMethod.status === 405 && wrongMethod.headers.get('allow') === 'POST', `HTTP ${wrongMethod.status}`)
