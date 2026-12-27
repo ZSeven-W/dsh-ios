@@ -924,8 +924,52 @@ export function simTapFrames(x: number, y: number): Uint8Array[] {
   return [simTouchFrame('begin', x, y), simTouchFrame('end', x, y)]
 }
 
-/** Resolve an origin-relative `wsUrl` from the grant into an absolute one. */
-export function resolveWsUrl(relative: string, location: { protocol: string; host: string }): string {
+interface DshClientTransportLike {
+  readonly streamBaseUrl?: string
+  readonly createWebSocket?: (url: string) => unknown
+}
+
+function dshClientTransport(): DshClientTransportLike | undefined {
+  const candidate = (globalThis as { __DSH_TRANSPORT__?: unknown }).__DSH_TRANSPORT__
+  return typeof candidate === 'object' && candidate !== null
+    ? candidate as DshClientTransportLike
+    : undefined
+}
+
+/**
+ * Resolve an origin-relative `wsUrl` from the grant into an absolute one.
+ *
+ * On standard web origins (`http:` / `https:`), the page's own host answers
+ * the upgrade. On DSH Desktop (`dsh-app://app/`), `location.host` (`app`) is
+ * not a reachable network host, so resolve against the Host's `streamBaseUrl`
+ * (passed explicitly or exposed on `globalThis.__DSH_TRANSPORT__`).
+ */
+export function resolveWsUrl(
+  relative: string,
+  location: { protocol: string; host: string },
+  streamBaseUrl?: string,
+): string {
+  if (/^wss?:\/\//i.test(relative)) return relative
+  if (location.protocol === 'http:' || location.protocol === 'https:') {
+    const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
+    return `${scheme}://${location.host}${relative}`
+  }
+  const base = streamBaseUrl ?? dshClientTransport()?.streamBaseUrl
+  if (typeof base === 'string' && base.length > 0) {
+    try {
+      const normalizedBase = base.endsWith('/') ? base : `${base}/`
+      const resolved = new URL(relative.startsWith('/') ? relative.slice(1) : relative, normalizedBase)
+      if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
+        resolved.protocol = resolved.protocol === 'https:' ? 'wss:' : 'ws:'
+        return resolved.href
+      }
+      if (resolved.protocol === 'ws:' || resolved.protocol === 'wss:') {
+        return resolved.href
+      }
+    } catch {
+      // fall through
+    }
+  }
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
   return `${scheme}://${location.host}${relative}`
 }
@@ -957,9 +1001,44 @@ export interface SimWebSocketLike {
 /** Injectable WebSocket constructor; defaults to the browser `WebSocket`. */
 export type SimWsFactory = (url: string) => SimWebSocketLike
 
+/** Optional DSH host opener (`ctx.connection.openWebSocket`) bound during plugin mount. */
+export type SimHostWsOpener = (relativePath: string) => SimWebSocketLike
+
+let hostWebSocketOpener: SimHostWsOpener | undefined
+
+/** Attach the host's relative-path WebSocket opener until its context disposes. */
+export function setHostWebSocketOpener(opener: SimHostWsOpener | undefined): () => void {
+  hostWebSocketOpener = opener
+  return () => {
+    if (hostWebSocketOpener === opener) hostWebSocketOpener = undefined
+  }
+}
+
 /** Default factory — only ever called from a mounted effect in a browser. */
 export function openBrowserSimWebSocket(url: string): SimWebSocketLike {
-  const ws = new WebSocket(url) as unknown as SimWebSocketLike
+  const factory = dshClientTransport()?.createWebSocket
+  const ws = (typeof factory === 'function' ? factory(url) : new WebSocket(url)) as unknown as SimWebSocketLike
   ws.binaryType = 'arraybuffer'
   return ws
+}
+
+/**
+ * Open the simulator control WebSocket from a relative grant path, preferring
+ * the host's `connection.openWebSocket` carrier (DSH Desktop + Web) when no
+ * custom test factory is supplied.
+ */
+export function openSimWebSocket(
+  relative: string,
+  location: { protocol: string; host: string },
+  customFactory?: SimWsFactory,
+): SimWebSocketLike {
+  if (customFactory !== undefined) {
+    return customFactory(resolveWsUrl(relative, location))
+  }
+  if (hostWebSocketOpener !== undefined && relative.startsWith('/')) {
+    const ws = hostWebSocketOpener(relative)
+    ws.binaryType = 'arraybuffer'
+    return ws
+  }
+  return openBrowserSimWebSocket(resolveWsUrl(relative, location))
 }

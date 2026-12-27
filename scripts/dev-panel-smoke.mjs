@@ -5075,6 +5075,56 @@ try {
         && client.simCopy('zh')[key] !== client.simCopy('en')[key] || key === 'deviceSiri'),
     'zh and en both filled',
   )
+
+  // DSH Desktop (`dsh-app://app/`) WebSocket URL resolution + carrier delegation
+  {
+    const prevTransport = globalThis.__DSH_TRANSPORT__
+    try {
+      const desktopLoc = { protocol: 'dsh-app:', host: 'app' }
+      const rel = '/_dsh/dsh-ios/ws?token=abc.123'
+      step(
+        'resolveWsUrl uses explicit streamBaseUrl on dsh-app:// Desktop scheme',
+        client.resolveWsUrl(rel, desktopLoc, 'http://127.0.0.1:4665') === 'ws://127.0.0.1:4665/_dsh/dsh-ios/ws?token=abc.123'
+          && client.resolveWsUrl(rel, desktopLoc, 'https://127.0.0.1:4665/') === 'wss://127.0.0.1:4665/_dsh/dsh-ios/ws?token=abc.123',
+        client.resolveWsUrl(rel, desktopLoc, 'http://127.0.0.1:4665'),
+      )
+      const created = []
+      globalThis.__DSH_TRANSPORT__ = {
+        streamBaseUrl: 'http://127.0.0.1:4777/',
+        createWebSocket: url => {
+          created.push(url)
+          return { readyState: 0, binaryType: 'blob', send() {}, close() {}, addEventListener() {}, removeEventListener() {} }
+        },
+      }
+      const desktopResolved = client.resolveWsUrl(rel, desktopLoc)
+      const transportWs = client.openSimWebSocket(rel, desktopLoc)
+      step(
+        'resolveWsUrl + openSimWebSocket fall back to __DSH_TRANSPORT__.streamBaseUrl and createWebSocket on Desktop',
+        desktopResolved === 'ws://127.0.0.1:4777/_dsh/dsh-ios/ws?token=abc.123'
+          && created[0] === 'ws://127.0.0.1:4777/_dsh/dsh-ios/ws?token=abc.123'
+          && transportWs.binaryType === 'arraybuffer',
+        desktopResolved,
+      )
+      const hostOpened = []
+      const detachOpener = client.setHostWebSocketOpener(path => {
+        hostOpened.push(path)
+        return { readyState: 0, binaryType: 'blob', send() {}, close() {}, addEventListener() {}, removeEventListener() {} }
+      })
+      try {
+        const hostWs = client.openSimWebSocket(rel, desktopLoc)
+        step(
+          'openSimWebSocket prefers ctx.connection.openWebSocket when mounted and sets arraybuffer binaryType',
+          hostOpened.length === 1 && hostOpened[0] === rel && hostWs.binaryType === 'arraybuffer',
+          hostOpened[0] ?? '(none)',
+        )
+      } finally {
+        detachOpener()
+      }
+    } finally {
+      if (prevTransport === undefined) delete globalThis.__DSH_TRANSPORT__
+      else globalThis.__DSH_TRANSPORT__ = prevTransport
+    }
+  }
 }
 
 const failed = results.filter(r => !r.ok)

@@ -42,7 +42,7 @@ import { SimStreamCard, type SimCardOptions } from './sim-stream-card.js'
 import { SimScreenshotCard } from './sim-screenshot-card.js'
 import { SimBuildRunCard } from './sim-build-run-card.js'
 import { SimRealStartCard } from './sim-real-start-card.js'
-import { IOS_SIM_CARD_TOOLS } from './protocol.js'
+import { IOS_SIM_CARD_TOOLS, setHostWebSocketOpener, type SimWebSocketLike } from './protocol.js'
 import { mountSimulatorPanelHost, type SimulatorPanelHost } from './sim-panel-host.js'
 import { installSimPanelRowTrigger, type SimulatorPanelSource } from './sim-panel-trigger.js'
 import { SimStatusCapsule } from './sim-status-capsule.js'
@@ -400,6 +400,17 @@ export function apply(ctx: ClientContext): void {
     { name: 'conversation.input.dock', id: 'dsh-ios-status', order: 40 },
     hostSyncedStatusCapsule(ctx),
   ))
+
+  // Optional DSH client connection carrier: on DSH Desktop (`dsh-app://app/`),
+  // `connection.openWebSocket` resolves relative upgrade paths against the
+  // loopback Host's `streamBaseUrl` using the authenticated Desktop WebSocket.
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['connection'], connectionCtx => connectionCtx.effect(() => {
+      const connection = (connectionCtx as { connection?: { openWebSocket?: (path: string) => unknown } }).connection
+      if (typeof connection?.openWebSocket !== 'function') return () => {}
+      return setHostWebSocketOpener(path => connection.openWebSocket!(path) as SimWebSocketLike)
+    }, 'dsh-ios: host WebSocket carrier'))
+  }
 
   if (typeof document !== 'undefined') {
     ctx.effect(() => {

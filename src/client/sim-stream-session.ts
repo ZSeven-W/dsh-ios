@@ -32,10 +32,9 @@ import type { PointerEvent as ReactPointerEvent, RefObject } from 'react'
 import {
   nextSimRotateOrientation,
   normalizePointerPoint,
-  openBrowserSimWebSocket,
+  openSimWebSocket,
   parseSimConfigFrame,
   requestStreamGrant,
-  resolveWsUrl,
   simRouteErrorTextOf,
   simButtonFrame,
   simRotateFrame,
@@ -153,7 +152,6 @@ export function useSimStream(options: SimStreamSessionOptions): SimStreamSession
    * arrives, when the budget is exhausted, or when a new switch reseeds. */
   const switchSettleRef = useRef<{ attemptsLeft: number }>()
   const settleTimerRef = useRef<ReturnType<typeof setInterval>>()
-  const makeWs = wsFactory ?? openBrowserSimWebSocket
 
   const clearSettleTimer = useCallback((): void => {
     if (settleTimerRef.current !== undefined) {
@@ -264,7 +262,7 @@ export function useSimStream(options: SimStreamSessionOptions): SimStreamSession
 
     const openWs = (wsUrl: string): void => {
       try {
-        ws = makeWs(resolveWsUrl(wsUrl, window.location))
+        ws = openSimWebSocket(wsUrl, window.location, wsFactory)
         wsRef.current = ws
       } catch (error) {
         // A WebSocket constructor that throws still leaves the img live;
@@ -327,7 +325,7 @@ export function useSimStream(options: SimStreamSessionOptions): SimStreamSession
     })
 
     return cleanup
-  }, [attempt, udid, autoReGrant, enabled, fetcher, makeWs, reportConnection, seededGrant, startSettleTimer])
+  }, [attempt, udid, autoReGrant, enabled, fetcher, wsFactory, reportConnection, seededGrant, startSettleTimer])
 
   const sendFrame = useCallback((frame: Uint8Array): void => {
     const ws = wsRef.current
