@@ -1,7 +1,8 @@
 {
   "name": "@zseven-w/dsh-ios",
-  "version": "0.1.0-rc.14",
-  "description": "DeepSeek Harness plugin for the iOS Simulator — build, run, and interact with a live simulator stream inside a conversation. Tested with DSH 0.1.5-rc.1.",
+  "version": "0.1.0-rc.15",
+  "description": "DeepSeek Harness plugin for iOS Simulator and USB physical iPhones — native DSH 0.4 right-sidebar live stream, background xcodebuild jobs, AXe UI tree, OCR, SwiftUI previews, and diagnostics.",
+  "icon": "./icon.svg",
   "license": "MIT",
   "keywords": [
     "dsh",
@@ -39,6 +40,7 @@
     "./package.json": "./package.json"
   },
   "files": [
+    "icon.svg",
     "lib",
     "src",
     "scripts",
@@ -75,13 +77,20 @@
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
+    "capabilities": {
+      "tools": true,
+      "skills": true,
+      "ui": true,
+      "jobs": true
+    },
     "client": {
       "inject": [
         "@deepseek-ai/dsh-client-ui-renderer",
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-tool",
-        "@deepseek-ai/dsh-client-ui-theme"
+        "@deepseek-ai/dsh-client-ui-theme",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
       ],
       "platform": "web"
     }
@@ -89,7 +98,7 @@
   "dshHostRuntime": {
     "server": {
       "requiredServices": ["tools"],
-      "optionalServices": ["skills", "webServer", "connection"],
+      "optionalServices": ["skills", "webServer", "connection", "jobs"],
       "requiredPackages": {
         "@deepseek-ai/dsh-tools": "0.1.5-rc.1"
       }

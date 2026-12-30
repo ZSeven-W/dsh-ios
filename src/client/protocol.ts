@@ -974,6 +974,39 @@ export function resolveWsUrl(
   return `${scheme}://${location.host}${relative}`
 }
 
+/**
+ * Resolve an origin-relative HTTP stream/screenshot URL from the grant.
+ *
+ * On standard web origins (`http:` / `https:`) or SSR (no location), returns
+ * `relative` unchanged. On DSH Desktop (`dsh-app://app/`), resolves against
+ * the Host's loopback `streamBaseUrl` so MJPEG `multipart/x-mixed-replace`
+ * frames stream directly without Electron's custom protocol buffering them.
+ */
+export function resolveSimHttpUrl(
+  relative: string,
+  location?: { protocol: string; host: string },
+  streamBaseUrl?: string,
+): string {
+  if (/^https?:\/\//i.test(relative)) return relative
+  const loc = location ?? (typeof window !== 'undefined' ? window.location : undefined)
+  if (loc === undefined || loc.protocol === 'http:' || loc.protocol === 'https:') {
+    return relative
+  }
+  const base = streamBaseUrl ?? dshClientTransport()?.streamBaseUrl
+  if (typeof base === 'string' && base.length > 0) {
+    try {
+      const normalizedBase = base.endsWith('/') ? base : `${base}/`
+      const resolved = new URL(relative.startsWith('/') ? relative.slice(1) : relative, normalizedBase)
+      if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
+        return resolved.href
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return relative
+}
+
 /** Map a pointer event on an element to normalized 0..1 stream coordinates. */
 export function normalizePointerPoint(
   event: { clientX: number; clientY: number },

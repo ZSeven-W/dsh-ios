@@ -375,7 +375,18 @@ export function apply(ctx: Context): () => Promise<void> {
   // observed in testing as "WDA keeps dying". The runner is still reaped by
   // an explicit stop, by plugin disposal, and by the phone going away.
   const wda = new WdaController({ idleTimeoutMs: 0 })
-  const tools = createSimTools(host, { wda, onFrontmostAppChanged: invalidateWdaTreeDepthMemory })
+  let jobs: { start: (...args: any[]) => string } | undefined
+  if (typeof (ctx as { inject?: unknown }).inject === 'function') {
+    ;(ctx as any).inject(['jobs'], (child: any) => {
+      jobs = child.jobs
+      child.effect(() => () => { jobs = undefined })
+    })
+  }
+  const tools = createSimTools(host, {
+    wda,
+    onFrontmostAppChanged: invalidateWdaTreeDepthMemory,
+    getJobs: () => jobs as any,
+  })
   const uiTools = createSimUiTools(host, { wda })
   const rowTools = createSimRowTools(host, { wda })
   const ocrTools = createSimOcrTools(host, { wda })
@@ -410,7 +421,7 @@ export function apply(ctx: Context): () => Promise<void> {
         ? { udid: wdaStat.device, name: wdaStat.device, kind: 'physical' as const }
         : null
     return {
-      version: '0.1.0-rc.14',
+      version: '0.1.0-rc.15',
       online: simStat.running || wdaStat.running,
       streamedDevice,
       serveSimSource: simStat.serveSimSource,

@@ -5120,9 +5120,78 @@ try {
       } finally {
         detachOpener()
       }
+      step(
+        'resolveSimHttpUrl rewrites relative stream URLs against streamBaseUrl on Desktop and leaves http/https untouched',
+        client.resolveSimHttpUrl('/_dsh/dsh-ios/stream?t=1', desktopLoc, 'http://127.0.0.1:4665') === 'http://127.0.0.1:4665/_dsh/dsh-ios/stream?t=1'
+          && client.resolveSimHttpUrl('/_dsh/dsh-ios/stream?t=1', { protocol: 'http:', host: 'localhost:4665' }) === '/_dsh/dsh-ios/stream?t=1',
+      )
     } finally {
       if (prevTransport === undefined) delete globalThis.__DSH_TRANSPORT__
       else globalThis.__DSH_TRANSPORT__ = prevTransport
+    }
+  }
+
+  // DSH 0.4 native right-sidebar integration (`sidebarRight` + `sidebarRightTabs`)
+  {
+    const addr = client.simSidebarResourceAddress('sess-1', 'call-42')
+    const parsed = client.parseSimSidebarResourceAddress(addr)
+    const registeredTabs = []
+    const registeredSlots = []
+    const openedResources = []
+    const sidebarStore = client.createSimulatorPanelStore()
+    const installed = client.installSimSidebarRight({
+      sidebarRight: {
+        openResource: resource => { openedResources.push(resource) },
+        registerCloseHandler: () => () => {},
+      },
+      sidebarRightTabs: {
+        register: def => { registeredTabs.push(def); return () => {} },
+      },
+      slots: {
+        inject: (_name, register) => register(),
+        register: (desc, comp) => { registeredSlots.push({ desc, comp }); return () => {} },
+      },
+      runtime: {
+        store: sidebarStore,
+        subscribeTheme: () => () => {},
+        getColorScheme: () => 'dark',
+        subscribeLocale: () => () => {},
+        getLocale: () => 'en',
+      },
+    })
+    try {
+      const req = {
+        sessionId: 'sess-1',
+        callId: 'call-42',
+        toolName: 'ios_sim_boot',
+        block: settledBlock('ios_sim_boot', BOOT_META),
+      }
+      const opened = installed.open(req)
+      const tabHtml = renderToString(React.createElement(client.SimSidebarTabBody, {
+        useTabInfo: () => ({ tab: { contentId: addr } }),
+        runtime: {
+          store: sidebarStore,
+          subscribeTheme: () => () => {},
+          getColorScheme: () => 'dark',
+          subscribeLocale: () => () => {},
+          getLocale: () => 'en',
+        },
+      }))
+      step(
+        'DSH 0.4 native sidebar-right registers resource + launcher tabs and opens resource URIs',
+        parsed?.sessionId === 'sess-1'
+          && parsed?.callId === 'call-42'
+          && registeredTabs.length === 2
+          && registeredTabs.some(t => t.id === client.SIM_SIDEBAR_TAB_ID && t.canOpen(addr) === true)
+          && registeredTabs.some(t => t.id === client.SIM_SIDEBAR_LAUNCHER_ID && Array.isArray(t.guide) && t.guide.length === 1)
+          && registeredSlots.length === 2
+          && opened === true
+          && openedResources[0] === addr
+          && tabHtml.includes('data-simulator-panel-surface="sidebar-right"'),
+        `${registeredTabs.length} tabs, ${openedResources.length} opens`,
+      )
+    } finally {
+      installed.dispose()
     }
   }
 }

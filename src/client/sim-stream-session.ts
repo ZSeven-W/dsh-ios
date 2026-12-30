@@ -35,6 +35,7 @@ import {
   openSimWebSocket,
   parseSimConfigFrame,
   requestStreamGrant,
+  resolveSimHttpUrl,
   simRouteErrorTextOf,
   simButtonFrame,
   simRotateFrame,
@@ -386,7 +387,7 @@ export function useSimStream(options: SimStreamSessionOptions): SimStreamSession
 
   return {
     phase,
-    streamUrl: grant?.streamUrl,
+    streamUrl: grant?.streamUrl === undefined ? undefined : resolveSimHttpUrl(grant.streamUrl),
     failure,
     wsOpen,
     orientation,

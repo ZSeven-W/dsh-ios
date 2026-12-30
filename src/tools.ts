@@ -204,6 +204,29 @@ export type ToolTarget =
   | { kind: 'simulator'; device: SimulatorDevice }
   | { kind: 'real'; device: RealDevice }
 
+/** Structural DSH 0.4 `ctx.jobs` contract (zero hard dependency on `@deepseek-ai/dsh-jobs`). */
+export interface SimJobsServiceLike {
+  start(spec: {
+    kind: string
+    label: string
+    description?: string
+    owner?: string
+    toolCall?: { callId: string; rootCallId: string }
+    run(job: {
+      readonly id: string
+      append(text: string): void
+      updateProgress(line: string): void
+    }): {
+      cancel(reason?: string): void
+      done: Promise<{
+        status: 'completed' | 'killed' | 'failed'
+        detail?: string
+        result?: string
+      }>
+    }
+  }): string
+}
+
 export interface SimToolsOptions {
   /** Plugin-owned cache root for screenshots and builds (default `<tmp>/dsh-ios`). */
   cacheDir?: string
@@ -217,6 +240,8 @@ export interface SimToolsOptions {
   realDevices?: RealDeviceResolution
   /** Invalidate UI-tree depth hints after a successful foreground-app change. */
   onFrontmostAppChanged?: (udid: string) => void
+  /** Optional DSH 0.4 `ctx.jobs` resolver for non-blocking `ios_sim_build_run(background: true)`. */
+  getJobs?: () => SimJobsServiceLike | undefined
 }
 
 /** The nine tool definitions bound to one sim host controller. */
@@ -947,6 +972,7 @@ export function createSimTools(host: SimHostController, options: SimToolsOptions
   const wda = options.wda
   const realDevices: RealDeviceResolution = options.realDevices ?? { matches: matchesRealDevice, resolve: getRealDevice }
   const onFrontmostAppChanged = options.onFrontmostAppChanged
+  const getJobs = options.getJobs
   /** Shared normalized control surface for the real-device interact path. */
   const wdaStream = wda === undefined ? undefined : new WdaStreamSource(wda)
 
@@ -1578,6 +1604,11 @@ export function createSimTools(host: SimHostController, options: SimToolsOptions
         type: 'string',
         description: 'Build configuration. Defaults to Debug.',
       },
+      background: {
+        type: 'boolean',
+        description: 'When true and DSH background jobs (ctx.jobs) are available, run the build/install/launch '
+          + 'in the background and return immediately with { state: "queued", jobId } so the conversation stays unblocked.',
+      },
     },
     output: {
       schema: {
@@ -1585,10 +1616,11 @@ export function createSimTools(host: SimHostController, options: SimToolsOptions
         additionalProperties: false,
         properties: {
           device: { ...deviceSchema, required: true },
-          state: { type: 'string', required: true, const: 'launched' },
-          bundleId: { type: 'string', required: true },
-          pid: { type: 'string', required: true },
-          appPath: { type: 'string', required: true },
+          state: { type: 'string', required: true, enum: ['launched', 'queued'] },
+          jobId: { type: 'string' },
+          bundleId: { type: 'string' },
+          pid: { type: 'string' },
+          appPath: { type: 'string' },
           projectPath: { type: 'string', required: true },
           scheme: { type: 'string' },
           configuration: { type: 'string', required: true },
@@ -1597,23 +1629,75 @@ export function createSimTools(host: SimHostController, options: SimToolsOptions
       },
       render: renderJson,
       presentationMeta: (_args: unknown, value: JsonValue): JsonValue => {
-        const result = value as unknown as SimBuildRunResult
+        const result = value as unknown as Partial<SimBuildRunResult> & { state?: string }
+        if (result.state !== 'launched' || result.device === undefined || typeof result.bundleId !== 'string') {
+          return null
+        }
         return {
           kind: 'sim-build-run',
           device: { ...result.device },
           bundleId: result.bundleId,
-          appPath: result.appPath,
+          ...(typeof result.appPath === 'string' ? { appPath: result.appPath } : {}),
         }
       },
     },
     timeoutMs: 600_000,
     isConcurrencySafe: () => false,
-    async execute(args: { projectPath: string; scheme?: string; udid?: string; configuration?: string }, exec) {
+    async execute(args: { projectPath: string; scheme?: string; udid?: string; configuration?: string; background?: boolean }, exec) {
       const target = detectProject(args.projectPath)
       const configuration = args.configuration !== undefined && args.configuration.trim() !== ''
         ? args.configuration.trim()
         : 'Debug'
       const reference = args.udid?.trim() ?? ''
+      const runInBackground = (
+        label: string,
+        deviceInfo: SimDeviceInfo,
+        physicalDevice: boolean,
+        runner: (signal: AbortSignal) => Promise<BuildRunResult>,
+      ) => {
+        const jobs = getJobs?.()
+        const execAny = exec as unknown as {
+          agent?: { id?: string }
+          callId?: string
+          rootCallId?: string
+        }
+        if (args.background !== true || jobs === undefined) return undefined
+        const jobId = jobs.start({
+          kind: 'ios-build',
+          label,
+          ...(execAny?.agent?.id !== undefined ? { owner: execAny.agent.id } : {}),
+          ...(execAny?.callId !== undefined
+            ? { toolCall: { callId: execAny.callId, rootCallId: execAny.rootCallId ?? execAny.callId } }
+            : {}),
+          run: job => {
+            const controller = new AbortController()
+            job.updateProgress(`Building ${args.scheme ?? args.projectPath} (${configuration})…`)
+            const done = runner(controller.signal).then(
+              built => ({
+                status: 'completed' as const,
+                result: JSON.stringify(built, null, 2),
+              }),
+              error => ({
+                status: controller.signal.aborted ? 'killed' as const : 'failed' as const,
+                detail: errorMessage(error).slice(0, 500),
+              }),
+            )
+            return {
+              cancel: (reason?: string) => { controller.abort(reason) },
+              done,
+            }
+          },
+        })
+        return {
+          device: deviceInfo,
+          state: 'queued' as const,
+          jobId,
+          projectPath: args.projectPath,
+          ...(args.scheme !== undefined ? { scheme: args.scheme } : {}),
+          configuration,
+          ...(physicalDevice ? { physicalDevice: true } : {}),
+        }
+      }
       if (reference !== '' && await matchesRealDevice(reference, exec.signal)) {
         // Physical-device pipeline: devicectl build/install/launch. The
         // serve-sim stream is not involved, so only macOS matters here.
@@ -1622,6 +1706,20 @@ export function createSimTools(host: SimHostController, options: SimToolsOptions
         }
         const device = await getRealDevice(reference, exec.signal)
         requireAvailable(device)
+        const queued = runInBackground(
+          `iOS device build & run (${args.scheme ?? args.projectPath})`,
+          realDeviceSummary(device),
+          true,
+          signal => buildRun({
+            target,
+            scheme: args.scheme,
+            configuration,
+            device: { kind: 'device', device },
+            cacheDir,
+            signal,
+          }),
+        )
+        if (queued !== undefined) return queued
         return buildRun({
           target,
           scheme: args.scheme,
@@ -1636,6 +1734,20 @@ export function createSimTools(host: SimHostController, options: SimToolsOptions
       // simctl install/launch need a booted device; boot is idempotent when
       // the fallback above already booted it.
       await bootDevice(device.udid)
+      const queued = runInBackground(
+        `iOS Simulator build & run (${args.scheme ?? args.projectPath})`,
+        { udid: device.udid, name: device.name, runtime: device.runtime, state: device.state },
+        false,
+        signal => buildRun({
+          target,
+          scheme: args.scheme,
+          configuration,
+          device: { kind: 'simulator', device },
+          cacheDir,
+          signal,
+        }),
+      )
+      if (queued !== undefined) return queued
       return buildRun({
         target,
         scheme: args.scheme,

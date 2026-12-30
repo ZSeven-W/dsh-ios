@@ -43,7 +43,13 @@ import { SimScreenshotCard } from './sim-screenshot-card.js'
 import { SimBuildRunCard } from './sim-build-run-card.js'
 import { SimRealStartCard } from './sim-real-start-card.js'
 import { IOS_SIM_CARD_TOOLS, setHostWebSocketOpener, type SimWebSocketLike } from './protocol.js'
-import { mountSimulatorPanelHost, type SimulatorPanelHost } from './sim-panel-host.js'
+import { mountSimulatorPanelHost, simulatorPanelStore, type SimulatorPanelHost } from './sim-panel-host.js'
+import {
+  installSimSidebarRight,
+  type InstalledSimSidebarRight,
+  type SidebarRightServiceLike,
+  type SidebarRightTabsLike,
+} from './sim-sidebar-right.js'
 import { installSimPanelRowTrigger, type SimulatorPanelSource } from './sim-panel-trigger.js'
 import { SimStatusCapsule } from './sim-status-capsule.js'
 
@@ -293,6 +299,23 @@ export {
   type SimStatusFetcher,
   type SimStatusPollTimers,
 } from './sim-status-capsule.js'
+export {
+  SIM_SIDEBAR_RESOURCE_PREFIX,
+  SIM_SIDEBAR_TAB_ID,
+  SIM_SIDEBAR_TAB_KIND,
+  SIM_SIDEBAR_LAUNCHER_ID,
+  SIM_SIDEBAR_LAUNCHER_KIND,
+  simSidebarResourceAddress,
+  parseSimSidebarResourceAddress,
+  SimSidebarIcon,
+  SimSidebarTabBody,
+  SimSidebarLauncherBody,
+  installSimSidebarRight,
+  type SidebarRightServiceLike,
+  type SidebarRightTabsLike,
+  type SimSidebarTabRuntimeOptions,
+  type InstalledSimSidebarRight,
+} from './sim-sidebar-right.js'
 export type { CompatibleToolDetailsViewProps } from './details-compat.js'
 
 /** Required client services. */
@@ -373,17 +396,43 @@ function hostSyncedStatusCapsule(
 
 /** Register canonical views plus the resident simulator panel surfaces. */
 export function apply(ctx: ClientContext): void {
-  // DSH 0.1.5 declares no keyed per-tool details-column seat, so the
-  // page-owned right panel host (openpencil's fallback-workbench mechanism)
-  // is the permanent simulator surface. Declared up front so the START cards
-  // can be handed the auto-open callback that resolves through it.
+  // Dual-mode right panel:
+  // - On DSH 0.4+ (when `sidebarRight` + `sidebarRightTabs` are present), the
+  //   simulator renders inside the native Dockkit right sidebar as a resource
+  //   tab + `+` guide launcher and the legacy fixed overlay host is suppressed.
+  // - On DSH < 0.4, the page-owned fixed right panel host mounts as fallback.
   let panelHost: SimulatorPanelHost | undefined
+  let nativeSidebar: InstalledSimSidebarRight | undefined
   let rowTriggerDispose: (() => void) | undefined
+
+  const openSource = (source: SimulatorPanelSource): boolean => {
+    if (nativeSidebar !== undefined) return nativeSidebar.open(source)
+    return panelHost?.open(source) ?? false
+  }
 
   // Auto-open: a settled START verb opens the panel once. openIfIdle (not
   // open) so a settle never replaces an already-open panel.
   const autoOpenSource = (source: SimulatorPanelSource): void => {
+    if (nativeSidebar !== undefined) {
+      nativeSidebar.openIfIdle(source)
+      return
+    }
     panelHost?.openIfIdle(source)
+  }
+
+  const ensureFallbackPanelHost = (): void => {
+    if (typeof document === 'undefined' || nativeSidebar !== undefined || panelHost !== undefined) return
+    panelHost = mountSimulatorPanelHost({
+      subscribeTheme: subscribeThemeOf(ctx),
+      getColorScheme: getColorSchemeOf(ctx),
+      subscribeLocale: subscribeLocaleOf(ctx),
+      getLocale: getLocaleOf(ctx),
+    })
+  }
+
+  const disposeFallbackPanelHost = (): void => {
+    panelHost?.dispose()
+    panelHost = undefined
   }
 
   registerCard(ctx, IOS_SIM_CARD_TOOLS.boot, SimStreamCard, autoOpenSource)
@@ -410,22 +459,49 @@ export function apply(ctx: ClientContext): void {
       if (typeof connection?.openWebSocket !== 'function') return () => {}
       return setHostWebSocketOpener(path => connection.openWebSocket!(path) as SimWebSocketLike)
     }, 'dsh-ios: host WebSocket carrier'))
+
+    // Optional DSH 0.4 native right-sidebar integration (`sidebarRight` +
+    // `sidebarRightTabs`). Activates automatically on DSH 0.4+ and suppresses
+    // the legacy page-owned panel host so only one simulator surface mounts.
+    ctx.inject(['sidebarRight', 'sidebarRightTabs'], sidebarCtx => sidebarCtx.effect(() => {
+      const scoped = sidebarCtx as unknown as {
+        sidebarRight?: SidebarRightServiceLike
+        sidebarRightTabs?: SidebarRightTabsLike
+      }
+      if (scoped.sidebarRight === undefined || scoped.sidebarRightTabs === undefined) return () => {}
+      disposeFallbackPanelHost()
+      const installed = installSimSidebarRight({
+        sidebarRight: scoped.sidebarRight,
+        sidebarRightTabs: scoped.sidebarRightTabs,
+        slots: ctx.slots as unknown as {
+          inject: (name: string, register: () => () => void) => () => void
+          register: (descriptor: Record<string, unknown>, component: (props: Record<string, unknown>) => React.JSX.Element) => () => void
+        },
+        runtime: {
+          store: simulatorPanelStore(),
+          subscribeTheme: subscribeThemeOf(ctx),
+          getColorScheme: getColorSchemeOf(ctx),
+          subscribeLocale: subscribeLocaleOf(ctx),
+          getLocale: getLocaleOf(ctx),
+        },
+      })
+      nativeSidebar = installed
+      return () => {
+        if (nativeSidebar === installed) nativeSidebar = undefined
+        installed.dispose()
+        ensureFallbackPanelHost()
+      }
+    }, 'dsh-ios: native sidebar-right tabs'))
   }
 
   if (typeof document !== 'undefined') {
     ctx.effect(() => {
-      panelHost = mountSimulatorPanelHost({
-        subscribeTheme: subscribeThemeOf(ctx),
-        getColorScheme: getColorSchemeOf(ctx),
-        subscribeLocale: subscribeLocaleOf(ctx),
-        getLocale: getLocaleOf(ctx),
-      })
-      rowTriggerDispose = installSimPanelRowTrigger(document, source => panelHost?.open(source) ?? false)
+      ensureFallbackPanelHost()
+      rowTriggerDispose = installSimPanelRowTrigger(document, openSource)
       return () => {
         rowTriggerDispose?.()
         rowTriggerDispose = undefined
-        panelHost?.dispose()
-        panelHost = undefined
+        disposeFallbackPanelHost()
       }
     }, 'dsh-ios: simulator panel host')
   }
